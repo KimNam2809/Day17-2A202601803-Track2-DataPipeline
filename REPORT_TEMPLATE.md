@@ -1,4 +1,4 @@
-﻿# Báo cáo LAB 17 — Data Pipeline Engineering
+# Báo cáo LAB 17 — Data Pipeline Engineering
 
 **Họ tên:** Lê Kim Nam - 2A202601803  **Lớp:** AICB-P2T2  **Ngày:** 2026-08-17
 
@@ -64,7 +64,7 @@ Tổng kết: **4 / 4 tiêu chí đạt**
 |---|---|
 | **Triệu chứng** | Bảng gold_training_set có số dòng tăng liên tục (cỡ 14k+), checksum thay đổi giữa các lượt chạy. |
 | **Nguyên nhân** | Bảng incremental đang dùng chiến lược "append" nhưng nguồn cdc có op='u' (update). Lệnh DAG có tính toán bị lặp lại hoặc truy vấn lưu đè lặp lại các record giống nhau. `max_active_runs` > 1 và `catchup=True` làm pipeline chạy song song sai thứ tự, ghi trùng lắp. |
-| **Cách khắc phục** | Đặt `unique_key = 'ticket_id'` và `incremental_strategy = 'merge'` trong cấu hình dbt model để hỗ trợ cập nhật dữ liệu khi insert. Trong DAG tắt catchup (`catchup=False`) và giới hạn chạy luân phiên 1 lượt (`max_active_runs=1`). |
+| **Cách khắc phục** | - **Sửa đổi**: Đặt `unique_key = 'ticket_id'` và `incremental_strategy = 'merge'` trong cấu hình dbt model. Trong DAG tắt catchup (`catchup=False`) và giới hạn chạy luân phiên 1 lượt (`max_active_runs=1`).<br>- **Cơ chế**: Việc dùng `merge` thay cho `append` đảm bảo hành vi "Upsert" (Idempotent write) — khi chèn dữ liệu, nếu `ticket_id` đã tồn tại thì nó sẽ ghi đè bản cập nhật mới nhất, nếu chưa có thì chèn mới, qua đó triệt tiêu hoàn toàn sự trùng lặp. Cấu hình `max_active_runs=1` ép các DAG run chạy tuần tự thay vì song song, giúp loại bỏ lỗi race condition (ghi đè lẫn lộn) giữa các luồng. |
 | **Bằng chứng** | trước: >14000 hàng · sau: 12480 hàng · checksum 3 lượt: 8dd7c98653 |
 
 ---
@@ -77,7 +77,7 @@ Tổng kết: **4 / 4 tiêu chí đạt**
 | **P99 độ trễ đo được** | **2.72 ngày** *(bắt buộc)* |
 | **Lookback đã chọn** | 3 ngày — vì P99 là 2.72, có nghĩa là 99% các sự kiện trễ đến nơi trong vòng 3 ngày so với event_time, lookback 3 ngày là đủ cho cửa sổ quét. |
 | **Nguyên nhân** | Cấu hình incremental quét chỉ với điều kiện `> max(event_date)`. Dữ liệu trễ (late-arriving data) sau 1 ngày sẽ bị bỏ qua (missed) vì chỉ lấy những ngày lớn hơn ngày đã xử lý gần nhất. |
-| **Cách khắc phục** | Đổi model thành `incremental_strategy = 'delete+insert'` và thêm unique_key `['event_date', 'customer_id']`. Cập nhật logic điều kiện trong dbt `where event_date >= (select max(event_date) from {{ this }}) - interval 3 day`. |
+| **Cách khắc phục** | - **Sửa đổi**: Đổi model thành `incremental_strategy = 'delete+insert'` và thêm unique_key `['event_date', 'customer_id']`. Cập nhật logic điều kiện trong dbt `where event_date >= (select max(event_date) from {{ this }}) - interval 3 day`.<br>- **Cơ chế**: Chiến lược `delete+insert` kết hợp với khoảng lùi (lookback) 3 ngày sẽ hoạt động theo nguyên lý tịnh tiến: hệ thống lùi về 3 ngày trước, xoá toàn bộ dữ liệu của 3 ngày này ở bảng đích, sau đó lấy toàn bộ dữ liệu gốc của 3 ngày này (bao gồm cả dữ liệu đúng hạn và dữ liệu trễ) nạp lại vào bảng đích. Điều này đảm bảo dữ liệu luôn tự làm đầy và cập nhật dứt điểm các event đến muộn nằm trong cửa sổ P99 mà không lo bị nhân đôi bản ghi. |
 | **Bằng chứng** | trước: <4000 hàng · sau: 9100 hàng |
 
 Vì sao chọn P99 làm căn cứ thay vì `max`? Chi phí của mỗi lựa chọn là gì?
@@ -93,7 +93,7 @@ Vì sao chọn P99 làm căn cứ thay vì `max`? Chi phí của mỗi lựa ch�
 | **Triệu chứng** | Dbt test lỗi `not_null` ở silver. Hàng loạt giá trị priority sai kiểu như string, null, gây ra lỗi downstream. |
 | **Nguyên nhân** | Hệ thống Backend (nguồn) phát các bản cập nhật gây ra các dạng dữ liệu priority ngoài quy chuẩn (chữ ghi "high", "urgent" thay vì kiểu nguyên 1..4), khiến việc ép kiểu (cast) thất bại. |
 | **Ba nhóm giá trị `priority` và cách xử lý từng nhóm** | Nhóm 1: Giá trị số chuẩn (1..4) -> giữ nguyên; Nhóm 2: Nhãn chữ (urgent, high, medium, low) -> map thành (1, 2, 3, 4); Nhóm 3: Null và không hợp lệ -> null -> đẩy vào quarantine. |
-| **Cách khắc phục** | - Viết macro `normalize_priority` bằng CASE WHEN để chuẩn hoá ba nhóm. <br>- Ở bảng `silver_tickets`, filter `where priority is not null`. <br>- Bảng `quarantine_tickets` bắt các bản ghi không chuẩn hoá được. <br>- Enforce contract cho `priority` (kiểu integer, check values 1..4, not null) trong schema.yml. |
+| **Cách khắc phục** | - **Sửa đổi**: Viết macro `normalize_priority` bằng CASE WHEN để chuẩn hoá ba nhóm. Ở bảng `silver_tickets`, filter `where priority is not null`. Bảng `quarantine_tickets` bắt các bản ghi không chuẩn hoá được. Enforce contract cho `priority` (kiểu integer, check values 1..4, not null) trong schema.yml.<br>- **Cơ chế**: Việc chuẩn hoá tập trung thông qua Data Contracts biến pipeline từ trạng thái "Garbage In, Garbage Out" thành "Garbage In, Quarantine Out". Các giá trị dị biệt không làm hỏng schema đích mà bị đẩy ra một luồng riêng (Dead-letter queue / Quarantine). Điều này hoạt động như một màng lọc bảo vệ tính toàn vẹn của dữ liệu tại tầng Silver, giúp dữ liệu vào hệ thống chính luôn sạch sẽ đúng hợp đồng (Contract Enforced), đồng thời không làm gián đoạn luồng chảy của các dữ liệu hợp lệ khác. |
 | **Bằng chứng** | `quarantine_tickets` = 312 hàng · `dbt test` 11/11 pass |
 
 Câu hỏi thiết kế: nên chặn ở tầng Bronze hay Silver? Vì sao **không** để
@@ -109,7 +109,7 @@ pipeline dừng khi gặp bản ghi lỗi?
 |---|---|
 | **Bài đã làm** | Cả A và B |
 | **Nguyên nhân** | Dashboard load chậm (tăng từ 2s -> 38s) do file dataset parquet bị phân rã manh mún (5000 file), thứ tự ngẫu nhiên. Tiến trình consumer bị crash ở giữa và lặp dữ liệu do cơ chế "commit trước khi insert". |
-| **Cách khắc phục** | **Task A**: Compact dataset dùng `COPY TO` theo định dạng Parquet với `PARTITION_BY (event_date)` (ngày, vì có 14 ngày/thư mục hợp lý), ORDER BY `customer_name, event_time` (để query với min/max statistics row_groups hiệu quả do tìm theo customer_name), set `row_group_size` nhỏ 5000 để min/max skip nhanh. Đổi dashboard query dùng `event_time >= date` và `hive_partitioning=true`. <br>**Task B**: Sửa file `ingest/consumer.py` đảm bảo **At-Least-Once** bằng cách dời `consumer.commit()` xuống dưới cùng. Viết lại hàm `write_batch` thành `INSERT ON CONFLICT (event_id) DO UPDATE ...` để giữ idempotent. |
+| **Cách khắc phục** | **Task A:**<br>- **Sửa đổi**: Compact dataset bằng `COPY TO` (định dạng Parquet) với `PARTITION_BY (event_date)` và `ORDER BY customer_name, event_time`. Chỉnh `row_group_size = 5000`. Đổi dashboard query dùng `event_time >= date` và `hive_partitioning=true`.<br>- **Cơ chế**: Bằng cách Partitioning theo ngày, Query Engine cắt bỏ hoàn toàn việc đọc các thư mục của những ngày không liên quan. Bằng cách Order By kết hợp Row Group Size nhỏ, dữ liệu được gom cụm vật lý, giúp DuckDB khai thác tối đa cấu trúc lưu trữ Min/Max Index của file Parquet để "bỏ qua" (skip) hàng loạt block dữ liệu bên trong nội bộ mỗi file. Tổng hợp lại, cơ chế Pruning giúp IO giảm theo cấp số nhân.<br>**Task B:**<br>- **Sửa đổi**: Dời lệnh `consumer.commit()` xuống ngay sau khi ghi file. Sửa câu SQL thành `INSERT ON CONFLICT (event_id) DO UPDATE ...`.<br>- **Cơ chế**: Đổi vị trí `commit` biến chiến lược xử lý thông điệp từ At-Most-Once thành At-Least-Once (nếu tiến trình chết trước khi commit, Message Broker sẽ luôn gửi lại dữ liệu ở lần chạy sau để không bị mất). Để đối phó với việc Broker "gửi lại" gây trùng lặp bản ghi, câu lệnh UPSERT (`ON CONFLICT DO UPDATE`) được áp dụng tạo nên cơ chế Ghi Idempotent — ghi một hay nhiều lần thì kết quả cuối cùng trên CSDL vẫn chỉ là một bản sao duy nhất. |
 | **Bằng chứng** | - Dashboard queries `rows scanned` giảm từ 5,000,000 xuống 139,958; `files` giảm từ 5,000 còn 14.<br>- Consumer `crash-test.py` xác nhận: Không trùng bản ghi, không mất bản ghi. C == A ✓ |
 
 ---

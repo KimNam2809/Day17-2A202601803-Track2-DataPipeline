@@ -1,6 +1,6 @@
 ﻿# Báo cáo LAB 17 — Data Pipeline Engineering
 
-**Họ tên:** AI  **Lớp:** AICB-P2T2  **Ngày:** 2026-08-17
+**Họ tên:** Lê Kim Nam - 2A202601803  **Lớp:** AICB-P2T2  **Ngày:** 2026-08-17
 
 ---
 
